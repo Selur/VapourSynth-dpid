@@ -5,6 +5,9 @@
 #include <string>
 #include <algorithm>
 #include <memory>
+#include <vector>
+
+#include "Kernels.hpp"
 
 
 struct DpidData {
@@ -14,7 +17,50 @@ struct DpidData {
     float src_left[3], src_top[3];
     bool process[3];
     bool read_chromaloc;
+    dpid::Isa isa;
+    dpid::KernelSet kernels;
+    std::vector<float> lut[3]; // pow(m / 16, lambda) for integer input, empty for float input or lambda == 1
 };
+
+
+float dpid::rangeWeight(float distance, float lambda) {
+    return std::pow(distance, lambda);
+}
+
+
+// For integer input the distance is always a multiple of 1/16 up to the peak value, so every weight comes from a table.
+static void buildLuts(DpidData *d, const VSVideoFormat &fmt) {
+    if (d->isa == dpid::Isa::C || fmt.sampleType != stInteger)
+        return;
+    const int size = 16 * ((1 << fmt.bitsPerSample) - 1) + 1;
+    for (int p = 0; p < fmt.numPlanes; p++) {
+        if (!d->process[p] || d->lambda[p] == 1.0f)
+            continue;
+        d->lut[p].resize(size);
+        for (int m = 0; m < size; m++)
+            d->lut[p][m] = dpid::rangeWeight(static_cast<float>(m) / 16.f, d->lambda[p]);
+    }
+}
+
+
+static bool readOpt(const VSMap *in, DpidData *d, const VSAPI *vsapi) {
+    int err;
+    int opt = vsh::int64ToIntS(vsapi->mapGetInt(in, "opt", 0, &err));
+    if (err)
+        opt = -1;
+    if (!dpid::selectIsa(opt, &d->isa))
+        return false;
+    switch (d->isa) {
+#if defined(DPID_X86)
+    case dpid::Isa::SSE2: d->kernels = dpid::kernelsSse2(); break;
+    case dpid::Isa::AVX2: d->kernels = dpid::kernelsAvx2(); break;
+#elif defined(DPID_NEON)
+    case dpid::Isa::NEON: d->kernels = dpid::kernelsNeon(); break;
+#endif
+    default: d->kernels = {}; break;
+    }
+    return true;
+}
 
 
 static float contribution(float f, float x, float y,
@@ -93,6 +139,104 @@ static void dpidProcess(const T * VS_RESTRICT srcp, int src_stride,
     }
 }
 
+// Window geometry with the expressions of dpidProcess, then the SIMD kernel of the sample type.
+static void dpidProcessSimd(const DpidData *d, int plane, const VSVideoFormat *fi,
+    const void *srcp, int src_stride, const void *downp, int down_stride, void *dstp, int dst_stride,
+    int src_w, int src_h, int dst_w, int dst_h, float src_left, float src_top) {
+
+    const float scale_x = static_cast<float>(src_w) / dst_w;
+    const float scale_y = static_cast<float>(src_h) / dst_h;
+    const int pad_w = (dst_w + 7) & ~7;
+
+    std::vector<float> sx(dst_w), ex(dst_w);
+    std::vector<int> sxr(dst_w), width(dst_w);
+    int max_w = 0;
+    for (int x = 0; x < dst_w; x++) {
+        sx[x] = std::clamp(x * scale_x + src_left, 0.f, static_cast<float>(src_w));
+        ex[x] = std::clamp((x + 1) * scale_x + src_left, 0.f, static_cast<float>(src_w));
+        sxr[x] = static_cast<int>(std::floor(sx[x]));
+        width[x] = std::max(static_cast<int>(std::ceil(ex[x])) - sxr[x], 0);
+        max_w = std::max(max_w, width[x]);
+    }
+
+    std::vector<int> syr(dst_h), eyr(dst_h);
+    std::vector<float> sy(dst_h), ey(dst_h);
+    for (int y = 0; y < dst_h; y++) {
+        sy[y] = std::clamp(y * scale_y + src_top, 0.f, static_cast<float>(src_h));
+        ey[y] = std::clamp((y + 1) * scale_y + src_top, 0.f, static_cast<float>(src_h));
+        syr[y] = static_cast<int>(std::floor(sy[y]));
+        eyr[y] = static_cast<int>(std::ceil(ey[y]));
+    }
+
+    // Columns outside a window keep index 0 and factor 1; their mask clears weight and pixel.
+    const size_t cells = static_cast<size_t>(std::max(max_w, 1)) * pad_w;
+    struct alignas(64) Block { float v[16]; };
+    auto alloc = [](size_t n) { return std::vector<Block>((n + 15) / 16); };
+    std::vector<Block> idxB = alloc(cells), hlB = alloc(cells), hrB = alloc(cells), maskB = alloc(cells), avgB = alloc(pad_w);
+    int32_t *idx = reinterpret_cast<int32_t *>(idxB.data());
+    float *hl = reinterpret_cast<float *>(hlB.data());
+    float *hr = reinterpret_cast<float *>(hrB.data());
+    int32_t *mask = reinterpret_cast<int32_t *>(maskB.data());
+    std::vector<int> group_w(pad_w / 4, 0);
+
+    for (int k = 0; k < max_w; k++) {
+        for (int x = 0; x < pad_w; x++) {
+            const size_t i = static_cast<size_t>(k) * pad_w + x;
+            idx[i] = 0;
+            hl[i] = 1.0f;
+            hr[i] = 1.0f;
+            mask[i] = 0;
+            if (x >= dst_w || k >= width[x])
+                continue;
+            const int ix = sxr[x] + k;
+            const float fx = static_cast<float>(ix);
+            idx[i] = ix;
+            if (fx < sx[x])
+                hl[i] = 1.0f - (sx[x] - fx);
+            if ((fx + 1.0f) > ex[x])
+                hr[i] = ex[x] - fx;
+            mask[i] = -1;
+        }
+    }
+    for (int x = 0; x < dst_w; x++)
+        group_w[x / 4] = std::max(group_w[x / 4], width[x]);
+
+    dpid::PlaneJob job {};
+    job.src = srcp;
+    job.src_stride = src_stride;
+    job.down = downp;
+    job.down_stride = down_stride;
+    job.dst = dstp;
+    job.dst_stride = dst_stride;
+    job.src_w = src_w;
+    job.src_h = src_h;
+    job.dst_w = dst_w;
+    job.dst_h = dst_h;
+    job.syr = syr.data();
+    job.eyr = eyr.data();
+    job.sy = sy.data();
+    job.ey = ey.data();
+    job.pad_w = pad_w;
+    job.max_w = max_w;
+    job.idx = idx;
+    job.hl = hl;
+    job.hr = hr;
+    job.mask = mask;
+    job.group_w = group_w.data();
+    job.lambda = d->lambda[plane];
+    job.lambda_one = d->lambda[plane] == 1.0f;
+    job.lut = d->lut[plane].empty() ? nullptr : d->lut[plane].data();
+    job.lut_max = static_cast<int>(d->lut[plane].size()) - 1;
+    job.avg = reinterpret_cast<float *>(avgB.data());
+
+    if (fi->sampleType == stFloat)
+        d->kernels.f32(job);
+    else if (fi->bytesPerSample == 1)
+        d->kernels.u8(job);
+    else
+        d->kernels.u16(job);
+}
+
 static const VSFrame *VS_CC dpidGetframe(int n, int activationReason, void *instanceData, void **frameData, VSFrameContext *frameCtx, VSCore *core, const VSAPI *vsapi) {
     DpidData *d = reinterpret_cast<DpidData *>(instanceData);
 
@@ -159,7 +303,10 @@ static const VSFrame *VS_CC dpidGetframe(int n, int activationReason, void *inst
                 }
 
                 // process
-                if (fi->sampleType == stInteger) {
+                if (d->isa != dpid::Isa::C) {
+                    dpidProcessSimd(d, plane, fi, src1p, src1_stride, src2p, src2_stride, dstp, dst_stride,
+                        src_w, src_h, dst_w, dst_h, src_left, src_top);
+                } else if (fi->sampleType == stInteger) {
                     if (fi->bytesPerSample == 1) {
                         dpidProcess(
                             reinterpret_cast<const uint8_t *>(src1p), src1_stride,
@@ -292,6 +439,9 @@ static void VS_CC dpidRawCreate(const VSMap *in, VSMap *out, void *userData, VSC
             d->read_chromaloc = true;
         }
 
+        if (!readOpt(in, d.get(), vsapi))
+            throw std::string{"opt is not supported by this CPU or build"};
+        buildLuts(d.get(), vi->format);
     } catch (const std::string &error) {
         vsapi->mapSetError(out, ("DpidRaw: " + error).c_str());
         vsapi->freeNode(d->node1);
@@ -385,6 +535,10 @@ static void VS_CC dpidCreate(const VSMap *in, VSMap *out, void *userData, VSCore
         if (err) {
             d->read_chromaloc = true;
         }
+
+        if (!readOpt(in, d.get(), vsapi))
+            throw std::string{"opt is not supported by this CPU or build"};
+        buildLuts(d.get(), vi->format);
     } catch (const std::string &error) {
         vsapi->mapSetError(out, ("Dpid: " + error).c_str());
         vsapi->freeNode(node);
@@ -419,7 +573,7 @@ static void VS_CC dpidCreate(const VSMap *in, VSMap *out, void *userData, VSCore
 
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI *vspapi) {
-    vspapi->configPlugin("com.wolframrhodium.dpid", "dpid", "Rapid, Detail-Preserving Image Downscaling", VS_MAKE_VERSION(8, 1), VAPOURSYNTH_API_VERSION, 0, plugin);
+    vspapi->configPlugin("com.wolframrhodium.dpid", "dpid", "Rapid, Detail-Preserving Image Downscaling", VS_MAKE_VERSION(8, 2), VAPOURSYNTH_API_VERSION, 0, plugin);
 
     vspapi->registerFunction("DpidRaw",
         "clip:vnode;"
@@ -428,7 +582,8 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI
         "src_left:float[]:opt;"
         "src_top:float[]:opt;"
         "read_chromaloc:int:opt;"
-        "planes:int[]:opt;",
+        "planes:int[]:opt;"
+        "opt:int:opt;",
         "clip:vnode;",
         dpidRawCreate, nullptr, plugin);
 
@@ -439,7 +594,8 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI
         "lambda:float[]:opt;"
         "src_left:float[]:opt;"
         "src_top:float[]:opt;"
-        "read_chromaloc:int:opt;",
+        "read_chromaloc:int:opt;"
+        "opt:int:opt;",
         "clip:vnode;",
         dpidCreate, nullptr, plugin);
 }

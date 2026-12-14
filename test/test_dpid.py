@@ -151,6 +151,27 @@ def main():
     fp = part.get_frame(0)
     check(set(bytes(fp[1])) == {2} and set(bytes(fp[2])) == {3}, "DpidRaw copies unprocessed planes from clip2")
 
+    # every SIMD tier of this CPU gives the bytes of the C++ path (opt=0)
+    tiers = []
+    for opt in (1, 2, 3):
+        try:
+            core.dpid.Dpid(src, width=16, height=12, opt=opt)
+            tiers.append(opt)
+        except vs.Error:
+            pass
+    print("SIMD tiers on this CPU: %s" % tiers)
+    for fmt in (vs.GRAY8, vs.GRAY16, vs.GRAYS):
+        for w, h in ((48, 36), (61, 43)):
+            base, _, _ = gray_clip(fmt, w, h)
+            for dst_w, dst_h, args in ((16, 12, {}), (23, 17, {"lambda": 0.5}), (9, 30, {"lambda": 2.0, "src_left": 0.3}),
+                                       (13, 5, {"lambda": -0.5, "src_top": -1.5}), (70, 50, {"lambda": 0.7}), (1, 1, {})):
+                ref = bytes(core.dpid.Dpid(base, width=dst_w, height=dst_h, opt=0, **args).get_frame(0)[0])
+                for opt in [-1] + tiers:
+                    got = bytes(core.dpid.Dpid(base, width=dst_w, height=dst_h, opt=opt, **args).get_frame(0)[0])
+                    check(got == ref, "%s %dx%d -> %dx%d %s opt=%d equals opt=0"
+                          % (core.get_video_format(fmt).name, w, h, dst_w, dst_h, args, opt))
+    expect_error(lambda: core.dpid.Dpid(src, width=16, height=12, opt=7), "unknown opt rejected", "opt is not supported")
+
     expect_error(lambda: core.dpid.Dpid(src), "same size rejected", "identical to input")
     expect_error(lambda: core.dpid.Dpid(src, width=0, height=0), "width and height 0 rejected", "can not be equal to 0")
     expect_error(lambda: core.dpid.Dpid(src.resize.Point(format=vs.GRAYH), width=16, height=12), "half float rejected", "only constant format")

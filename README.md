@@ -16,7 +16,7 @@ sample type & bps: RGB/YUV/GRAY 8-16 bit integer or floating point.
 ## Usage
 
 ```python
-dpid.Dpid(clip clip[, int width=0, int height=0, float lambda=1.0, float[] src_left=0, float[] src_top=0, bool read_chromaloc=True])
+dpid.Dpid(clip clip[, int width=0, int height=0, float lambda=1.0, float[] src_left=0, float[] src_top=0, bool read_chromaloc=True, int opt=-1])
 ```
 
 - clip:
@@ -63,10 +63,14 @@ dpid.Dpid(clip clip[, int width=0, int height=0, float lambda=1.0, float[] src_l
 
     Whether to read `_ChromaLocation` property.
 
+- opt: (Default: -1)
+
+    Instruction set: -1 = best available, 0 = C++, 1 = SSE2, 2 = AVX2, 3 = NEON. All give the same output; an instruction set the CPU or build lacks is an error.
+
 ---
 
 ```python
-dpid.DpidRaw(clip clip[, clip clip2, float lambda=1.0, float[] src_left=0, float[] src_top=0, bool read_chromaloc=True, int[] planes=[0, 1, 2]])
+dpid.DpidRaw(clip clip[, clip clip2, float lambda=1.0, float[] src_left=0, float[] src_top=0, bool read_chromaloc=True, int[] planes=[0, 1, 2], int opt=-1])
 ```
 
 - clip:
@@ -98,9 +102,13 @@ dpid.DpidRaw(clip clip[, clip clip2, float lambda=1.0, float[] src_left=0, float
 
     Any unprocessed planes will be simply copied from `clip2`.
 
+- opt: (Default: -1)
+
+    (Same as `dpid.Dpid()`)
+
 ## Fork changes (Selur/VapourSynth-dpid)
 
-- VapourSynth API 4 (`VapourSynthPluginInit2`), plugin version 8.1; arguments and results unchanged.
+- VapourSynth API 4 (`VapourSynthPluginInit2`), plugin version 8.2; arguments and results unchanged (8.2 adds `opt`).
 - Meson build at the top level with vendored API 4 headers (`include/vapoursynth`), used when no system headers are found.
 - meson-python wheels for Windows x64, Linux x86_64 and macOS arm64; the wheel puts the plugin into `site-packages/vapoursynth/plugins`:
 
@@ -108,4 +116,6 @@ dpid.DpidRaw(clip clip[, clip clip2, float lambda=1.0, float[] src_left=0, float
     pip install .
     ```
 
-- `test/test_dpid.py` compares the output with a Python reference of the algorithm; float rounding of different compilers may differ by one step.
+- SSE2, AVX2 and NEON kernels, chosen at runtime (`opt`). Each lane computes one output pixel with the operations of the C++ path in the same order, so every instruction set gives the same bytes. For integer input the range kernel `pow(distance, lambda)` comes from a table: the distance is always a multiple of 1/16.
+- Built with `-ffp-contract=off`: GCC and Clang no longer fuse multiply and add, so Linux and macOS give the same output as Windows except where the C library's `pow` differs (lambda other than 1).
+- `test/test_dpid.py` compares the output with a Python reference of the algorithm (float rounding of different compilers may differ by one step) and every available instruction set with `opt=0`.
